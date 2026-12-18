@@ -1,0 +1,1133 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Pong Arena Classic</title><script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script><style>html,body{margin:0;padding:0;overflow:hidden;background:#000;}</style></head><body><script>window.Modules = window.Modules || {};window.Modules = window.Modules || {};var canvas = document.createElement('canvas');canvas.id = 'game-canvas';canvas.style.cssText = 'position:fixed;top:0;left:0;width:100vw;height:100vh;display:block';document.body.appendChild(canvas);function gcResize(){canvas.width = window.innerWidth; canvas.height = window.innerHeight;}window.addEventListener('resize', gcResize); gcResize();var gcParams = new URLSearchParams(location.search);var gcIsTV = gcParams.has('tv');var gcCodeChars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';function gcNewCode(){var c='';var a=crypto.getRandomValues(new Uint32Array(4));for(var i=0;i<a.length;i++)c+=gcCodeChars[a[i]%gcCodeChars.length];return c;}var gcCode = gcIsTV ? gcNewCode() : (gcParams.get('join')||'');function gcJoinURL(){var u=new URL(location.href);u.search='';u.searchParams.set('join',gcCode);return u.toString();}function gcLoadQR(){return new Promise(function(res){if(window.qrcode)return res(window.qrcode);var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js';s.onload=function(){res(window.qrcode||null);};s.onerror=function(){res(null);};document.head.appendChild(s);});}var Net = {code: gcCode, role: gcIsTV ? 'host' : 'player', ws: null, open: false, handlers: [], retry: 0, id: Math.random().toString(36).slice(2), onMessage: function(fn){this.handlers.push(fn);}, send: function(m){if(this.ws && this.ws.readyState === 1){this.ws.send(JSON.stringify(m));return true;}return false;}, connect: function(){var self = this;if(!this.code)return;clearTimeout(this.rt);  var url = (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/ws/' + this.code + '?role=' + this.role + '&id=' + encodeURIComponent(this.id);  var ws;try{ws = new WebSocket(url);}catch(e){return self.retryConnect();}  self.ws = ws;  ws.onopen = function(){if(self.ws !== ws)return;self.open = true;self.retry = 0;};  ws.onmessage = function(e){if(self.ws !== ws)return;if(e.data === 'pong')return;var m;try{m = JSON.parse(e.data);}catch(er){return;}self.handlers.forEach(function(h){h(m);});};  ws.onclose = function(){if(self.ws !== ws)return;self.open = false;self.retryConnect();};  ws.onerror = function(){}; }, retryConnect: function(){var self = this;clearTimeout(this.rt);this.retry = Math.min(6, (this.retry || 0) + 1);this.rt = setTimeout(function(){self.connect();}, [0,400,1000,2000,3000,5000,8000][this.retry]);} };setInterval(function(){if(Net.ws && Net.ws.readyState === 1){try{Net.ws.send('ping');}catch(e){}}}, 8000);if (Net.code) Net.connect();window.Modules = window.Modules || {};
+window.Modules.Config = (function () {
+  var Config = {
+    COLORS: {
+      BG: "#000000",
+      FG: "#ffffff",
+      FLASH: "#ffffff"
+    },
+    COURT: {
+      WIDTH: 800,
+      HEIGHT: 600,
+      PADDLE_WIDTH: 12,
+      PADDLE_HEIGHT: 90,
+      BALL_SIZE: 12,
+      PADDLE_MARGIN: 24
+    },
+    SPEEDS: {
+      BASE_BALL_SPEED: 360,
+      BALL_SPEED_INCREMENT: 1.05,
+      MAX_BALL_SPEED_MULT: 2,
+      PADDLE_SPEED: 520
+    },
+    SCORE: {
+      WIN_SCORE: 11,
+      WIN_MARGIN: 2
+    },
+    TIMING: {
+      SCORE_PAUSE_MS: 1000,
+      HEARTBEAT_INTERVAL_MS: 2000,
+      DISCONNECT_TIMEOUT_MS: 10000
+    },
+    init: function (ctx) {
+      // Intentionally a no-op: pure data module.
+    }
+  };
+  return Config;
+})();
+
+(function () {
+  'use strict';
+
+  var COUNTDOWN_MS = 3000;
+  var MAX_LAUNCH_ANGLE = Math.PI / 6;
+  var MAX_HIT_ANGLE = Math.PI / 3;
+
+  var ctx = null;
+  var state = 'lobby';
+  var scores = { left: 0, right: 0 };
+  var ball = { x: 0, y: 0, vx: 0, vy: 0 };
+  var paddles = { left: { y: 0 }, right: { y: 0 } };
+  var winner = null;
+  var countdownMs = 0;
+  var disconnected = { left: false, right: false };
+  var connected = { left: false, right: false };
+  var listeners = [];
+  var paddleVel = { left: 0, right: 0 };
+  var pauseMs = 0;
+  var scoredOn = null;
+  var speed = 0;
+
+  function cfg() {
+    return window.Modules.Config;
+  }
+
+  function isHost() {
+    return !!(ctx && ctx.isHost);
+  }
+
+  function isValidSide(side) {
+    return side === 'left' || side === 'right';
+  }
+
+  function clamp(v, lo, hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+  }
+
+  function halfPaddleHeight() {
+    return cfg().COURT.PADDLE_HEIGHT / 2;
+  }
+
+  function ballRadius() {
+    return cfg().COURT.BALL_SIZE / 2;
+  }
+
+  // Front (court-facing) edge X of a paddle. Paddle y values are paddle centers.
+  function faceX(side) {
+    var C = cfg().COURT;
+    return side === 'left'
+      ? C.PADDLE_MARGIN + C.PADDLE_WIDTH
+      : C.WIDTH - C.PADDLE_MARGIN - C.PADDLE_WIDTH;
+  }
+
+  function randomSide() {
+    return Math.random() < 0.5 ? 'left' : 'right';
+  }
+
+  function isBallHeld() {
+    return ball.vx === 0 && ball.vy === 0;
+  }
+
+  function getSnapshot() {
+    return {
+      state: state,
+      scores: { left: scores.left, right: scores.right },
+      ball: { x: ball.x, y: ball.y },
+      paddles: { left: { y: paddles.left.y }, right: { y: paddles.right.y } },
+      winner: winner,
+      countdown: state === 'countdown' ? countdownMs : 0,
+      disconnected: { left: disconnected.left, right: disconnected.right }
+    };
+  }
+
+  function setState(newState) {
+    if (state === newState) return;
+    state = newState;
+    var snap = getSnapshot();
+    for (var i = 0; i < listeners.length; i++) {
+      try {
+        listeners[i](newState, snap);
+      } catch (e) {
+        // Listener errors must not break the authoritative simulation.
+      }
+    }
+  }
+
+  function resetBallCenter() {
+    var C = cfg().COURT;
+    ball.x = C.WIDTH / 2;
+    ball.y = C.HEIGHT / 2;
+    ball.vx = 0;
+    ball.vy = 0;
+  }
+
+  function resetPositions() {
+    var C = cfg().COURT;
+    resetBallCenter();
+    speed = cfg().SPEEDS.BASE_BALL_SPEED;
+    paddles.left.y = C.HEIGHT / 2;
+    paddles.right.y = C.HEIGHT / 2;
+    paddleVel.left = 0;
+    paddleVel.right = 0;
+  }
+
+  // Launch from center toward the given side at base speed with a small random angle.
+  function launchBall(towardSide) {
+    var C = cfg().COURT;
+    var S = cfg().SPEEDS;
+    speed = S.BASE_BALL_SPEED;
+    var dirX = towardSide === 'left' ? -1 : 1;
+    var angle = (Math.random() * 2 - 1) * MAX_LAUNCH_ANGLE;
+    ball.x = C.WIDTH / 2;
+    ball.y = C.HEIGHT / 2;
+    ball.vx = dirX * speed * Math.cos(angle);
+    ball.vy = speed * Math.sin(angle);
+  }
+
+  function startCountdown() {
+    countdownMs = COUNTDOWN_MS;
+    setState('countdown');
+  }
+
+  function movePaddles(dt) {
+    var C = cfg().COURT;
+    var half = halfPaddleHeight();
+    var dtS = dt / 1000;
+    var sides = ['left', 'right'];
+    for (var i = 0; i < sides.length; i++) {
+      var side = sides[i];
+      var p = paddles[side];
+      p.y = clamp(p.y + paddleVel[side] * dtS, half, C.HEIGHT - half);
+    }
+  }
+
+  function scorePoint(scorer) {
+    var S = cfg().SCORE;
+    var C = cfg().COURT;
+    var opponent = scorer === 'left' ? 'right' : 'left';
+    scores[scorer] += 1;
+    var s = scores[scorer];
+    var o = scores[opponent];
+
+    if (s >= S.WIN_SCORE && (s - o) >= S.WIN_MARGIN) {
+      winner = scorer;
+      resetBallCenter();
+      setState('win');
+      return;
+    }
+
+    scoredOn = opponent;
+    resetBallCenter();
+    speed = cfg().SPEEDS.BASE_BALL_SPEED;
+    pauseMs = cfg().TIMING.SCORE_PAUSE_MS;
+    setState('scoring-pause');
+  }
+
+  function bounceOffPaddle(side) {
+    var S = cfg().SPEEDS;
+    var r = ballRadius();
+    var offset = clamp((ball.y - paddles[side].y) / halfPaddleHeight(), -1, 1);
+    var angle = offset * MAX_HIT_ANGLE;
+
+    speed = Math.min(
+      speed * S.BALL_SPEED_INCREMENT,
+      S.BASE_BALL_SPEED * S.MAX_BALL_SPEED_MULT
+    );
+
+    var dirX = side === 'left' ? 1 : -1;
+    ball.vx = dirX * speed * Math.cos(angle);
+    ball.vy = speed * Math.sin(angle);
+    ball.x = faceX(side) + (side === 'left' ? r : -r);
+  }
+
+  function isPaddleHit(side) {
+    return Math.abs(ball.y - paddles[side].y) <= halfPaddleHeight() + ballRadius();
+  }
+
+  function stepBall(dt) {
+    var C = cfg().COURT;
+    var r = ballRadius();
+    var dtS = dt / 1000;
+    var prevX = ball.x;
+
+    ball.x += ball.vx * dtS;
+    ball.y += ball.vy * dtS;
+
+    // Top/bottom wall reflection (no speed change).
+    if (ball.y - r < 0) {
+      ball.y = r;
+      ball.vy = Math.abs(ball.vy);
+    } else if (ball.y + r > C.HEIGHT) {
+      ball.y = C.HEIGHT - r;
+      ball.vy = -Math.abs(ball.vy);
+    }
+
+    // Left paddle plane crossing (ball moving left).
+    if (ball.vx < 0) {
+      var lx = faceX('left');
+      if (ball.x - r <= lx && prevX - r >= lx) {
+        if (isPaddleHit('left')) {
+          bounceOffPaddle('left');
+        } else {
+          scorePoint('right');
+        }
+        return;
+      }
+    } else if (ball.vx > 0) {
+      // Right paddle plane crossing (ball moving right).
+      var rx = faceX('right');
+      if (ball.x + r >= rx && prevX + r <= rx) {
+        if (isPaddleHit('right')) {
+          bounceOffPaddle('right');
+        } else {
+          scorePoint('left');
+        }
+        return;
+      }
+    }
+  }
+
+  function init(c) {
+    ctx = c;
+    state = 'lobby';
+    scores = { left: 0, right: 0 };
+    ball = { x: 0, y: 0, vx: 0, vy: 0 };
+    paddles = { left: { y: 0 }, right: { y: 0 } };
+    winner = null;
+    countdownMs = 0;
+    disconnected = { left: false, right: false };
+    connected = { left: false, right: false };
+    listeners = [];
+    paddleVel = { left: 0, right: 0 };
+    pauseMs = 0;
+    scoredOn = null;
+    speed = 0;
+    resetPositions();
+  }
+
+  function setPlayerConnected(side, isConnected) {
+    if (!isValidSide(side)) return;
+    connected[side] = !!isConnected;
+
+    if (!connected[side]) {
+      paddleVel[side] = 0;
+      if (state === 'playing' || state === 'countdown' || state === 'scoring-pause') {
+        disconnected[side] = true;
+        setState('disconnected');
+      } else if (state === 'disconnected') {
+        disconnected[side] = true;
+      }
+      return;
+    }
+
+    if (state === 'lobby') {
+      if (connected.left && connected.right) {
+        startCountdown();
+      }
+      return;
+    }
+
+    if (state === 'disconnected') {
+      disconnected[side] = false;
+      if (connected.left && connected.right) {
+        disconnected.left = false;
+        disconnected.right = false;
+        countdownMs = 0;
+        pauseMs = 0;
+        if (isBallHeld()) {
+          launchBall(scoredOn || randomSide());
+        }
+        setState('playing');
+      }
+    }
+  }
+
+  function applyInput(side, dir) {
+    if (!isHost()) return;
+    if (!isValidSide(side)) return;
+    var d = Number(dir);
+    if (d > 0) d = 1;
+    else if (d < 0) d = -1;
+    else d = 0;
+    paddleVel[side] = d * cfg().SPEEDS.PADDLE_SPEED;
+  }
+
+  function update(dt) {
+    if (!isHost()) return;
+    if (typeof dt !== 'number' || !isFinite(dt) || dt < 0) dt = 0;
+
+    if (state === 'countdown') {
+      movePaddles(dt);
+      countdownMs -= dt;
+      if (countdownMs <= 0) {
+        countdownMs = 0;
+        launchBall(randomSide());
+        setState('playing');
+      }
+    } else if (state === 'scoring-pause') {
+      movePaddles(dt);
+      pauseMs -= dt;
+      if (pauseMs <= 0) {
+        pauseMs = 0;
+        launchBall(scoredOn || randomSide());
+        setState('playing');
+      }
+    } else if (state === 'playing') {
+      movePaddles(dt);
+      stepBall(dt);
+    }
+  }
+
+  function getState() {
+    return getSnapshot();
+  }
+
+  function applySnapshot(snapshot) {
+    if (!snapshot) return;
+    var prev = state;
+
+    if (snapshot.scores) {
+      scores.left = snapshot.scores.left;
+      scores.right = snapshot.scores.right;
+    }
+    if (snapshot.ball) {
+      ball.x = snapshot.ball.x;
+      ball.y = snapshot.ball.y;
+    }
+    if (snapshot.paddles) {
+      if (snapshot.paddles.left) paddles.left.y = snapshot.paddles.left.y;
+      if (snapshot.paddles.right) paddles.right.y = snapshot.paddles.right.y;
+    }
+    if (snapshot.disconnected) {
+      disconnected.left = !!snapshot.disconnected.left;
+      disconnected.right = !!snapshot.disconnected.right;
+    }
+    winner = snapshot.winner === undefined ? null : snapshot.winner;
+    countdownMs = snapshot.countdown || 0;
+
+    if (typeof snapshot.state === 'string') {
+      state = snapshot.state;
+    }
+
+    if (state !== prev) {
+      var snap = getSnapshot();
+      for (var i = 0; i < listeners.length; i++) {
+        try {
+          listeners[i](state, snap);
+        } catch (e) {
+          // Ignore listener errors.
+        }
+      }
+    }
+  }
+
+  function resetMatch() {
+    scores = { left: 0, right: 0 };
+    winner = null;
+    countdownMs = 0;
+    pauseMs = 0;
+    scoredOn = null;
+    disconnected.left = false;
+    disconnected.right = false;
+    resetPositions();
+    setState('lobby');
+    if (connected.left && connected.right) {
+      startCountdown();
+    }
+  }
+
+  function onStateChange(callback) {
+    if (typeof callback === 'function') {
+      listeners.push(callback);
+    }
+  }
+
+  window.Modules = window.Modules || {};
+  window.Modules.GameLogic = {
+    init: init,
+    setPlayerConnected: setPlayerConnected,
+    applyInput: applyInput,
+    update: update,
+    getState: getState,
+    applySnapshot: applySnapshot,
+    resetMatch: resetMatch,
+    onStateChange: onStateChange
+  };
+})();
+
+(function () {
+  window.Modules = window.Modules || {};
+
+  var ctx = null;
+  var clientId = null;
+  var isHost = false;
+
+  // Host-side state
+  var players = { left: null, right: null };
+  var lastSeen = {};
+  var sideConnected = { left: false, right: false };
+  var lobbyListeners = [];
+  var hostAccum = 0;
+
+  // Client-side state
+  var mySide = null;
+  var assignedListeners = [];
+  var clientAccum = 0;
+  var lastDir = 0;
+
+  function generateClientId() {
+    var chars = '0123456789abcdefghijklmnopqrstuvwxyz';
+    var s = '';
+    for (var i = 0; i < 16; i++) {
+      s += chars.charAt(Math.floor(Math.random() * 36));
+    }
+    return s;
+  }
+
+  function timing() {
+    return window.Modules.Config.TIMING;
+  }
+
+  function sideOf(id) {
+    if (!id) return null;
+    if (players.left === id) return 'left';
+    if (players.right === id) return 'right';
+    return null;
+  }
+
+  function lobbyState() {
+    return { left: players.left !== null, right: players.right !== null };
+  }
+
+  function notifyLobby() {
+    var state = lobbyState();
+    for (var i = 0; i < lobbyListeners.length; i++) {
+      lobbyListeners[i]({ left: state.left, right: state.right });
+    }
+  }
+
+  function markConnected(side) {
+    if (!sideConnected[side]) {
+      sideConnected[side] = true;
+      window.Modules.GameLogic.setPlayerConnected(side, true);
+    }
+  }
+
+  function findFreeSide(now) {
+    var sides = ['left', 'right'];
+    var i;
+    for (i = 0; i < sides.length; i++) {
+      if (players[sides[i]] === null) return sides[i];
+    }
+    // Reclaim a side whose player has gone stale so a reconnecting phone can take it back
+    var timeout = timing().DISCONNECT_TIMEOUT_MS;
+    for (i = 0; i < sides.length; i++) {
+      var id = players[sides[i]];
+      if (now - (lastSeen[id] || 0) > timeout) return sides[i];
+    }
+    return null;
+  }
+
+  function sendAssign(id, side) {
+    ctx.net.send({ type: 'assign', clientId: id, side: side });
+  }
+
+  // ---------- Host handlers ----------
+
+  function handleHostJoin(msg) {
+    var id = msg.clientId;
+    if (typeof id !== 'string' || id.length === 0) return;
+    var now = Date.now();
+
+    var existing = sideOf(id);
+    if (existing) {
+      // Already assigned: refresh liveness and re-send assign in case it was lost
+      lastSeen[id] = now;
+      markConnected(existing);
+      sendAssign(id, existing);
+      return;
+    }
+
+    var side = findFreeSide(now);
+    if (!side) return;
+
+    var previous = players[side];
+    if (previous !== null) {
+      delete lastSeen[previous];
+    }
+
+    players[side] = id;
+    lastSeen[id] = now;
+    markConnected(side);
+    notifyLobby();
+    sendAssign(id, side);
+  }
+
+  function handleHostInput(msg) {
+    var id = msg.clientId;
+    var side = sideOf(id);
+    if (!side) return;
+    lastSeen[id] = Date.now();
+    markConnected(side);
+    window.Modules.GameLogic.applyInput(side, msg.dir);
+  }
+
+  function checkDisconnects(now) {
+    var timeout = timing().DISCONNECT_TIMEOUT_MS;
+    var sides = ['left', 'right'];
+    for (var i = 0; i < sides.length; i++) {
+      var side = sides[i];
+      var id = players[side];
+      if (id === null) continue;
+      if (sideConnected[side] && now - (lastSeen[id] || 0) > timeout) {
+        sideConnected[side] = false;
+        window.Modules.GameLogic.setPlayerConnected(side, false);
+      }
+    }
+  }
+
+  // ---------- Client handlers ----------
+
+  function handleClientAssign(msg) {
+    if (msg.clientId !== clientId) return;
+    var first = mySide === null;
+    mySide = msg.side;
+    if (first) {
+      for (var i = 0; i < assignedListeners.length; i++) {
+        assignedListeners[i](mySide);
+      }
+    }
+  }
+
+  function handleClientSnapshot(msg) {
+    window.Modules.GameLogic.applySnapshot(msg.state);
+  }
+
+  // ---------- Dispatch ----------
+
+  function handleMessage(msg) {
+    if (!msg || typeof msg !== 'object') return;
+    if (isHost) {
+      if (msg.type === 'join') handleHostJoin(msg);
+      else if (msg.type === 'input') handleHostInput(msg);
+      // 'assign' and 'snapshot' are ignored by host
+    } else {
+      if (msg.type === 'assign') handleClientAssign(msg);
+      else if (msg.type === 'snapshot') handleClientSnapshot(msg);
+      // 'join' and 'input' are ignored by clients
+    }
+  }
+
+  // ---------- Public API ----------
+
+  function init(c) {
+    ctx = c;
+    clientId = generateClientId();
+    isHost = !!c.isHost;
+
+    c.net.onMessage(handleMessage);
+
+    if (isHost) {
+      players = { left: null, right: null };
+      lastSeen = {};
+      sideConnected = { left: false, right: false };
+      lobbyListeners = lobbyListeners || [];
+      hostAccum = 0;
+    } else {
+      mySide = null;
+      assignedListeners = assignedListeners || [];
+      clientAccum = 0;
+      lastDir = 0;
+      c.net.send({ type: 'join', clientId: clientId });
+    }
+  }
+
+  function tick(dt) {
+    if (!ctx) return;
+    var interval = timing().HEARTBEAT_INTERVAL_MS;
+
+    if (isHost) {
+      hostAccum += dt;
+      if (hostAccum >= interval) {
+        hostAccum -= interval;
+        if (hostAccum < 0 || hostAccum > interval) hostAccum = 0;
+        ctx.net.send({
+          type: 'snapshot',
+          state: window.Modules.GameLogic.getState()
+        });
+        checkDisconnects(Date.now());
+      }
+    } else {
+      clientAccum += dt;
+      if (clientAccum >= interval) {
+        clientAccum -= interval;
+        if (clientAccum < 0 || clientAccum > interval) clientAccum = 0;
+        if (mySide === null) {
+          ctx.net.send({ type: 'join', clientId: clientId });
+        } else {
+          // Periodic input doubles as a liveness heartbeat for the host
+          ctx.net.send({ type: 'input', clientId: clientId, dir: lastDir });
+        }
+      }
+    }
+  }
+
+  function sendInput(dir) {
+    if (!ctx || isHost) return;
+    lastDir = dir;
+    ctx.net.send({ type: 'input', clientId: clientId, dir: dir });
+  }
+
+  function onAssigned(callback) {
+    if (typeof callback !== 'function') return;
+    assignedListeners.push(callback);
+    if (mySide !== null) {
+      callback(mySide);
+    }
+  }
+
+  function onLobbyUpdate(callback) {
+    if (typeof callback !== 'function') return;
+    lobbyListeners.push(callback);
+  }
+
+  window.Modules.Networking = {
+    init: init,
+    tick: tick,
+    sendInput: sendInput,
+    onAssigned: onAssigned,
+    onLobbyUpdate: onLobbyUpdate
+  };
+})();
+
+(function () {
+  window.Modules = window.Modules || {};
+
+  var ctx = null;
+  var colors = { BG: '#000000', FG: '#ffffff' };
+  var els = {};
+
+  function readColors() {
+    var cfg = window.Modules.Config;
+    if (cfg && cfg.COLORS) {
+      if (cfg.COLORS.BG) colors.BG = cfg.COLORS.BG;
+      if (cfg.COLORS.FG) colors.FG = cfg.COLORS.FG;
+    }
+  }
+
+  function makeEl(tag, styles, text) {
+    var el = document.createElement(tag);
+    if (styles) {
+      for (var k in styles) {
+        if (Object.prototype.hasOwnProperty.call(styles, k)) el.style[k] = styles[k];
+      }
+    }
+    if (text !== undefined && text !== null) el.textContent = text;
+    return el;
+  }
+
+  function buildRoot() {
+    els.root = makeEl('div', {
+      position: 'fixed',
+      left: '0px',
+      top: '0px',
+      width: '100%',
+      height: '100%',
+      pointerEvents: 'none',
+      fontFamily: 'monospace',
+      color: colors.FG,
+      zIndex: '10',
+      boxSizing: 'border-box'
+    });
+    document.body.appendChild(els.root);
+  }
+
+  function fullScreenOverlay(extra) {
+    var styles = {
+      position: 'absolute',
+      left: '0px',
+      top: '0px',
+      width: '100%',
+      height: '100%',
+      background: colors.BG,
+      display: 'flex',
+      flexDirection: 'column',
+      alignItems: 'center',
+      justifyContent: 'center',
+      pointerEvents: 'auto',
+      boxSizing: 'border-box',
+      padding: '20px',
+      color: colors.FG
+    };
+    if (extra) {
+      for (var k in extra) styles[k] = extra[k];
+    }
+    return makeEl('div', styles);
+  }
+
+  function buildDisconnectBanner() {
+    var banner = makeEl('div', {
+      position: 'absolute',
+      left: '50%',
+      top: '16px',
+      transform: 'translateX(-50%)',
+      background: colors.BG,
+      color: colors.FG,
+      border: '2px solid ' + colors.FG,
+      padding: '12px 20px',
+      fontSize: '20px',
+      textAlign: 'center',
+      display: 'none',
+      pointerEvents: 'none',
+      whiteSpace: 'nowrap'
+    }, 'Player disconnected, waiting to reconnect');
+    els.banner = banner;
+    els.root.appendChild(banner);
+  }
+
+  // ---------- TV ----------
+
+  function buildTV() {
+    // Lobby overlay
+    var lobby = fullScreenOverlay();
+    lobby.style.display = 'flex';
+
+    var title = makeEl('div', { fontSize: '48px', marginBottom: '24px' }, 'PONG ARENA');
+    var code = makeEl('div', { fontSize: '32px', marginBottom: '16px' },
+      'Room code: ' + (ctx.net && ctx.net.code ? ctx.net.code : '----'));
+    var qrBox = makeEl('div', {
+      background: '#ffffff',
+      padding: '12px',
+      marginBottom: '16px',
+      minWidth: '200px',
+      minHeight: '200px',
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center'
+    });
+    var waiting = makeEl('div', { fontSize: '24px', marginTop: '8px' }, 'Waiting for 0/2 players');
+
+    lobby.appendChild(title);
+    lobby.appendChild(code);
+    lobby.appendChild(qrBox);
+    lobby.appendChild(waiting);
+    els.root.appendChild(lobby);
+
+    els.lobby = lobby;
+    els.qrBox = qrBox;
+    els.lobbyWaiting = waiting;
+
+    // Win overlay (hidden by default)
+    var win = fullScreenOverlay();
+    win.style.display = 'none';
+    var winText = makeEl('div', { fontSize: '56px', marginBottom: '32px' }, ' WINS');
+    var playAgain = makeEl('button', {
+      fontFamily: 'monospace',
+      fontSize: '28px',
+      padding: '14px 28px',
+      background: colors.BG,
+      color: colors.FG,
+      border: '3px solid ' + colors.FG,
+      cursor: 'pointer',
+      pointerEvents: 'auto'
+    }, 'Play Again');
+    playAgain.onclick = function () {
+      if (window.Modules.GameLogic && typeof window.Modules.GameLogic.resetMatch === 'function') {
+        window.Modules.GameLogic.resetMatch();
+      }
+      win.style.display = 'none';
+    };
+    win.appendChild(winText);
+    win.appendChild(playAgain);
+    els.root.appendChild(win);
+    els.win = win;
+    els.winText = winText;
+
+    buildDisconnectBanner();
+
+    // Lobby updates from networking
+    if (window.Modules.Networking && typeof window.Modules.Networking.onLobbyUpdate === 'function') {
+      window.Modules.Networking.onLobbyUpdate(function (lobbyState) {
+        var s = lobbyState || {};
+        var count = (s.left ? 1 : 0) + (s.right ? 1 : 0);
+        els.lobbyWaiting.textContent = 'Waiting for ' + count + '/2 players';
+      });
+    }
+  }
+
+  function renderQR() {
+    var url = ctx.joinURL();
+    els.qrBox.innerHTML = '';
+    if (window.QRCode) {
+      try {
+        new window.QRCode(els.qrBox, { text: url, width: 200, height: 200 });
+        return;
+      } catch (e) {
+        els.qrBox.innerHTML = '';
+      }
+    }
+    var img = makeEl('img', { width: '200px', height: '200px', display: 'block' });
+    img.alt = 'Join QR code';
+    img.src = 'https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=' + encodeURIComponent(url);
+    els.qrBox.appendChild(img);
+  }
+
+  async function setupTVQR() {
+    try {
+      await ctx.loadQR();
+      renderQR();
+    } catch (e) {
+      els.qrBox.innerHTML = '';
+      els.qrBox.appendChild(makeEl('div', { color: '#000000', fontSize: '14px', wordBreak: 'break-all', maxWidth: '200px' },
+        ctx.joinURL()));
+    }
+  }
+
+  // ---------- Phone ----------
+
+  function buildPhone() {
+    var overlay = fullScreenOverlay({ justifyContent: 'flex-start', padding: '0px' });
+
+    var status = makeEl('div', {
+      fontSize: '22px',
+      padding: '16px',
+      textAlign: 'center',
+      borderBottom: '2px solid ' + colors.FG,
+      width: '100%',
+      boxSizing: 'border-box'
+    }, 'Waiting for assignment...');
+
+    var zones = makeEl('div', {
+      display: 'flex',
+      flexDirection: 'column',
+      flex: '1 1 auto',
+      width: '100%'
+    });
+
+    function makeZone(label, dir) {
+      var btn = makeEl('div', {
+        flex: '1 1 0px',
+        width: '100%',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        fontSize: '40px',
+        fontWeight: 'bold',
+        color: colors.FG,
+        background: colors.BG,
+        border: '2px solid ' + colors.FG,
+        boxSizing: 'border-box',
+        touchAction: 'none',
+        userSelect: 'none',
+        webkitUserSelect: 'none',
+        cursor: 'pointer'
+      }, label);
+
+      btn.addEventListener('pointerdown', function (e) {
+        e.preventDefault();
+        els.activeDir = dir;
+        if (window.Modules.Networking && typeof window.Modules.Networking.sendInput === 'function') {
+          window.Modules.Networking.sendInput(dir);
+        }
+      });
+
+      function release(e) {
+        if (e) e.preventDefault();
+        els.activeDir = 0;
+        if (window.Modules.Networking && typeof window.Modules.Networking.sendInput === 'function') {
+          window.Modules.Networking.sendInput(0);
+        }
+      }
+      btn.addEventListener('pointerup', release);
+      btn.addEventListener('pointercancel', release);
+
+      return btn;
+    }
+
+    var upBtn = makeZone('UP', -1);
+    var downBtn = makeZone('DOWN', 1);
+    zones.appendChild(upBtn);
+    zones.appendChild(downBtn);
+
+    overlay.appendChild(status);
+    overlay.appendChild(zones);
+    els.root.appendChild(overlay);
+
+    els.phoneOverlay = overlay;
+    els.phoneStatus = status;
+    els.activeDir = 0;
+
+    buildDisconnectBanner();
+
+    if (window.Modules.Networking && typeof window.Modules.Networking.onAssigned === 'function') {
+      window.Modules.Networking.onAssigned(function (side) {
+        if (side === 'left') {
+          els.phoneStatus.textContent = 'You are the LEFT paddle';
+        } else if (side === 'right') {
+          els.phoneStatus.textContent = 'You are the RIGHT paddle';
+        } else {
+          els.phoneStatus.textContent = 'Waiting for assignment...';
+        }
+      });
+    }
+  }
+
+  // ---------- Shared ----------
+
+  function handleStateChange(newState, snapshot) {
+    if (els.banner) {
+      els.banner.style.display = newState === 'disconnected' ? 'block' : 'none';
+    }
+
+    if (ctx && ctx.isTV) {
+      if (els.lobby) {
+        els.lobby.style.display = newState === 'lobby' ? 'flex' : 'none';
+      }
+      if (els.win) {
+        if (newState === 'win') {
+          var winner = snapshot && snapshot.winner ? snapshot.winner : '';
+          els.winText.textContent = winner + ' WINS';
+          els.win.style.display = 'flex';
+        } else {
+          els.win.style.display = 'none';
+        }
+      }
+    }
+  }
+
+  window.Modules.UI = {
+    init: function (context) {
+      ctx = context;
+      readColors();
+      buildRoot();
+
+      if (ctx.isTV) {
+        buildTV();
+      } else {
+        buildPhone();
+      }
+
+      if (window.Modules.GameLogic && typeof window.Modules.GameLogic.onStateChange === 'function') {
+        window.Modules.GameLogic.onStateChange(handleStateChange);
+      }
+
+      if (ctx.isTV) {
+        setupTVQR();
+      }
+    },
+    handleStateChange: handleStateChange
+  };
+})();
+
+
+(function () {
+  'use strict';
+
+  var FLASH_DURATION_MS = 500;
+
+  var Scene = {
+    ctx: null,
+    g: null,
+    _prevTotal: null,
+    _flashT: 0,
+
+    init: function (ctx) {
+      Scene.ctx = ctx;
+      Scene.g = ctx.canvas.getContext('2d');
+      this.ctx = Scene.ctx;
+      this.g = Scene.g;
+      Scene._prevTotal = null;
+      Scene._flashT = 0;
+    },
+
+    renderFrame: function (dt) {
+      var Modules = window.Modules;
+      var ctx = Scene.ctx;
+
+      // (1) Networking heartbeat / join-resend runs on every client.
+      Modules.Networking.tick(dt);
+
+      // (2) Only the host advances the simulation.
+      if (ctx.isHost === true) {
+        Modules.GameLogic.update(dt);
+      }
+
+      // (3) Read authoritative state every frame.
+      var state = Modules.GameLogic.getState();
+
+      // (4) Only the TV draws. Phones leave the canvas blank.
+      if (ctx.isTV === true) {
+        Scene._drawTV(state, dt);
+      }
+    },
+
+    _drawTV: function (state, dt) {
+      var g = Scene.g;
+      var canvas = Scene.ctx.canvas;
+      var Config = window.Modules.Config;
+      var COLORS = Config.COLORS;
+      var COURT = Config.COURT;
+
+      var cw = canvas.width;
+      var ch = canvas.height;
+      var W = COURT.WIDTH;
+      var H = COURT.HEIGHT;
+
+      // Clear full canvas with background color.
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.globalAlpha = 1;
+      g.fillStyle = COLORS.BG;
+      g.fillRect(0, 0, cw, ch);
+
+      // Uniform letterboxed scale, centered.
+      var s = Math.min(cw / W, ch / H);
+      var ox = (cw - W * s) / 2;
+      var oy = (ch - H * s) / 2;
+      g.setTransform(s, 0, 0, s, ox, oy);
+
+      // Center dashed line.
+      g.fillStyle = COLORS.FG;
+      var dashW = Math.max(2, Math.round(W * 0.008));
+      var dashH = Math.round(H * 0.04);
+      var gap = Math.round(H * 0.03);
+      var cx = Math.round(W / 2 - dashW / 2);
+      for (var y = 0; y < H; y += dashH + gap) {
+        g.fillRect(cx, y, dashW, dashH);
+      }
+
+      // Paddles, inset by PADDLE_MARGIN from each edge.
+      var pw = COURT.PADDLE_WIDTH;
+      var ph = COURT.PADDLE_HEIGHT;
+      var pm = COURT.PADDLE_MARGIN;
+      g.fillStyle = COLORS.FG;
+      g.fillRect(pm, state.paddles.left.y, pw, ph);
+      g.fillRect(W - pm - pw, state.paddles.right.y, pw, ph);
+
+      // Ball.
+      var bs = COURT.BALL_SIZE;
+      g.fillRect(state.ball.x, state.ball.y, bs, bs);
+
+      // Score, top-center, left | right.
+      var scoreSize = Math.round(H * 0.18);
+      g.font = 'bold ' + scoreSize + 'px monospace';
+      g.textAlign = 'center';
+      g.textBaseline = 'top';
+      g.fillStyle = COLORS.FG;
+      var sy = Math.round(H * 0.03);
+      g.fillText(String(state.scores.left), W * 0.25, sy);
+      g.fillText(String(state.scores.right), W * 0.75, sy);
+
+      // Score-change flash detection (total points increased).
+      var total = state.scores.left + state.scores.right;
+      if (Scene._prevTotal !== null && total > Scene._prevTotal) {
+        Scene._flashT = FLASH_DURATION_MS;
+      }
+      Scene._prevTotal = total;
+
+      if (Scene._flashT > 0) {
+        Scene._flashT = Math.max(0, Scene._flashT - (typeof dt === 'number' ? dt : 0));
+      }
+
+      // Brief screen-edge flash with alpha fade (drawn in screen pixels).
+      if (Scene._flashT > 0) {
+        var alpha = Scene._flashT / FLASH_DURATION_MS;
+        var lw = Math.max(4, Math.round(ch * 0.03));
+        g.setTransform(1, 0, 0, 1, 0, 0);
+        g.globalAlpha = alpha;
+        g.strokeStyle = COLORS.FLASH;
+        g.lineWidth = lw;
+        g.strokeRect(lw / 2, lw / 2, cw - lw, ch - lw);
+        g.globalAlpha = 1;
+        g.setTransform(s, 0, 0, s, ox, oy);
+      }
+
+      // Win banner. The Play Again button is a DOM element drawn by UI.
+      if (state.state === 'win') {
+        var bannerSize = Math.round(H * 0.14);
+        g.font = 'bold ' + bannerSize + 'px monospace';
+        g.textAlign = 'center';
+        g.textBaseline = 'middle';
+        g.fillStyle = COLORS.FG;
+        g.fillText('WINNER', W / 2, H / 2);
+      }
+
+      // Restore default transform state.
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.globalAlpha = 1;
+    }
+  };
+
+  window.Modules = window.Modules || {};
+  window.Modules.Scene = Scene;
+})();
+var ctx = {canvas: canvas, isTV: gcIsTV, isHost: gcIsTV, net: Net, joinURL: gcJoinURL, loadQR: gcLoadQR};Object.keys(window.Modules).forEach(function(name){var mod = window.Modules[name]; if (mod && typeof mod.init === 'function') { mod.init(ctx); }});var gcLast = 0;function gcFrame(t){Object.keys(window.Modules).forEach(function(name){var mod = window.Modules[name]; if (mod && typeof mod.renderFrame === 'function') { mod.renderFrame(t - gcLast); }}); gcLast = t; requestAnimationFrame(gcFrame);}requestAnimationFrame(gcFrame);</script></body></html>
