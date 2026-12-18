@@ -578,6 +578,9 @@ window.Modules.Config = (function () {
   function handleMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
     if (isHost) {
+      // The relay wraps every phone-to-host message as { t: 'from', id, m: <phone's message> };
+      // unwrap it here so the game's own join/input protocol (msg.type) still works.
+      if (msg.t === 'from' && msg.m && typeof msg.m === 'object') msg = msg.m;
       if (msg.type === 'join') handleHostJoin(msg);
       else if (msg.type === 'input') handleHostInput(msg);
       // 'assign' and 'snapshot' are ignored by host
